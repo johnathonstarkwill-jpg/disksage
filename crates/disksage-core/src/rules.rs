@@ -2474,11 +2474,11 @@ fn run_cmd_stdout_in_dir_with_timeout(
         }
     };
 
-    let stdout_bytes = reader_handle.join().ok()?;
     let status = status?;
     if !status.success() {
         return None;
     }
+    let stdout_bytes = reader_handle.join().ok()?;
     Some(String::from_utf8_lossy(&stdout_bytes).into_owned())
 }
 
