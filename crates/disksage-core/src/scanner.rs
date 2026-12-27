@@ -5,12 +5,15 @@ use anyhow::{bail, Context, Result};
 use jwalk::rayon::ThreadPoolBuilder;
 use jwalk::{ClientState, Parallelism, WalkDirGeneric};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::{CStr, CString};
+#[cfg(target_os = "macos")]
+use std::ffi::CStr;
+use std::ffi::CString;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
