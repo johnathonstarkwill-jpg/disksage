@@ -1,0 +1,619 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DiskSage — 本地极速扫描与语义清理整理</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Header & Persistent Volume Telemetry -->
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse>
+              <path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"></path>
+              <path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"></path>
+            </svg>
+          </div>
+          <div>
+            <div class="brand-title">DiskSage</div>
+            <div class="brand-sub">本地极速盘情 · 语义清理 · 微信归档</div>
+          </div>
+        </div>
+
+        <nav class="main-nav" aria-label="主导航">
+          <button type="button" class="nav-tab is-active" data-tab="overview">
+            <span>总览</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="cleanup">
+            <span>深度清理</span>
+            <span id="nav-cleanup-badge" class="nav-badge hidden">0</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="organize">
+            <span>归类整理</span>
+            <span class="nav-hint">微信/散落</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="settings">
+            <span>设置 &amp; MCP</span>
+          </button>
+        </nav>
+
+        <div class="topbar-actions">
+          <span id="sse-status-pill" class="status-pill status-idle" title="实时事件通道">SSE 未连接</span>
+          <button type="button" id="btn-toggle-activity" class="btn btn-ghost btn-sm" title="查看实时日志">
+            实时日志 <span id="activity-count" class="count-chip">0</span>
+          </button>
+          <button type="button" id="btn-auth-manage" class="btn btn-ghost btn-sm" title="会话令牌">令牌</button>
+        </div>
+      </div>
+
+      <div class="telemetry-bar">
+        <div class="telemetry-inner">
+          <div id="volume-summary-line" class="telemetry-stats">
+            <span class="muted">尚未加载扫描数据 — 点击右侧运行本地只读扫描</span>
+          </div>
+          <div class="telemetry-controls">
+            <input
+              type="text"
+              id="custom-scan-paths"
+              class="input input-sm"
+              placeholder="可选扫描路径（留空扫 macOS 默认目录，多个用逗号分隔）"
+              aria-label="自定义扫描路径"
+            />
+            <button type="button" id="btn-rescan" class="btn btn-primary btn-sm">
+              重新扫描
+            </button>
+          </div>
+        </div>
+        <div id="live-progress-strip" class="progress-strip hidden" role="status" aria-live="polite">
+          <span class="spinner" aria-hidden="true"></span>
+          <span id="live-progress-text">正在执行任务…</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Token Bootstrap / Recovery Gate -->
+    <section id="auth-gate" class="auth-gate hidden" aria-label="会话认证">
+      <div class="card auth-card">
+        <div class="auth-header">
+          <h2>输入本地会话令牌 (Session Token)</h2>
+          <p class="muted">
+            为防止浏览器恶意页面通过 CSRF 访问本地磁盘接口，DiskSage 需要终端启动时输出的 64 位会话令牌。
+            从 <code>http://127.0.0.1:&lt;port&gt;/#token=...</code> 打开时会自动提取并立即清理 URL。
+          </p>
+        </div>
+        <form id="auth-form" class="auth-form">
+          <label class="field">
+            <span>会话令牌 (<code>X-DiskSage-Token</code>)</span>
+            <input
+              type="password"
+              id="auth-token-input"
+              class="input"
+              placeholder="粘贴终端打印的 64 位十六进制 Token"
+              autocomplete="off"
+              required
+            />
+          </label>
+          <div id="auth-error" class="inline-alert alert-danger hidden"></div>
+          <div class="auth-actions">
+            <button type="submit" class="btn btn-primary">连接本地服务</button>
+            <button type="button" id="btn-auth-cancel" class="btn btn-ghost hidden">返回</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- Live SSE Event Drawer -->
+    <aside id="activity-drawer" class="activity-drawer hidden" aria-label="实时事件日志">
+      <div class="activity-header">
+        <strong>实时任务日志 (SSE)</strong>
+        <div class="row-actions">
+          <button type="button" id="btn-clear-activity" class="btn btn-ghost btn-xs">清空</button>
+          <button type="button" id="btn-close-activity" class="btn btn-ghost btn-xs">收起</button>
+        </div>
+      </div>
+      <div id="activity-log-list" class="activity-list">
+        <div class="muted empty-mini">暂无事件记录</div>
+      </div>
+    </aside>
+
+    <!-- Main Content Views -->
+    <main class="main-container">
+      <!-- View 1: Overview -->
+      <section id="view-overview" class="view-pane" aria-label="总览">
+        <div id="overview-empty" class="card empty-state hidden">
+          <h2>欢迎使用 DiskSage</h2>
+          <p class="muted">
+            本地并行扫描使用物理块 (<code>st_blocks</code>) 与硬链接去重，自动跳过 iCloud 云端占位文件，绝不触发下载，且默认严格只读。
+          </p>
+          <div class="empty-actions">
+            <button type="button" id="btn-empty-scan" class="btn btn-primary">立即扫描本机磁盘</button>
+            <button type="button" id="btn-empty-go-settings" class="btn btn-secondary">配置 AI 与 MCP</button>
+          </div>
+        </div>
+
+        <div id="overview-content" class="stack-lg hidden">
+          <!-- Capacity Card -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>SSD 容量与盘情</h2>
+                <p id="overview-scan-meta" class="muted"></p>
+              </div>
+              <div id="tm-snapshot-pill" class="pill pill-neutral">Time Machine 本地快照: 0</div>
+            </div>
+            <div class="capacity-gauge-wrap">
+              <div id="capacity-gauge" class="capacity-gauge" aria-label="磁盘空间分布条"></div>
+              <div id="capacity-legend" class="capacity-legend"></div>
+            </div>
+            <details id="tm-snapshots-details" class="tm-details hidden">
+              <summary>查看当前 Time Machine 本地快照列表</summary>
+              <ul id="tm-snapshots-list" class="mono-list"></ul>
+            </details>
+          </div>
+
+          <!-- TCC / Permission Blindspots Banner -->
+          <div id="blindspots-banner" class="card alert-banner alert-warning hidden">
+            <div class="banner-head">
+              <div>
+                <h3 id="blindspots-title">权限盲区提示</h3>
+                <p class="muted">
+                  DiskSage 始终以当前普通用户权限运行（不弹 <code>sudo</code>）。以下目录被 macOS TCC 或文件系统权限阻挡：
+                </p>
+              </div>
+              <button type="button" id="btn-toggle-fda-guide" class="btn btn-secondary btn-sm">授权指引</button>
+            </div>
+            <ul id="blindspots-list" class="blindspot-list"></ul>
+            <div id="fda-guide-box" class="fda-guide hidden">
+              <h4>macOS 完全磁盘访问权限 (Full Disk Access) 配置步骤</h4>
+              <ol>
+                <li>打开 <strong>系统设置 → 隐私与安全性 → 完全磁盘访问权限</strong>。</li>
+                <li>点击左下角 <code>+</code> 或开启您当前运行 <code>disksage</code> 的终端应用（如 Terminal、iTerm2、Warp、Ghostty）。</li>
+                <li>完全重启终端后重新运行 <code>disksage ui</code>，然后点击顶部 <strong>重新扫描</strong>。</li>
+                <li>若暂不授权系统容器，也可在「归类整理」页手动添加自定义聊天/下载目录进行扫描。</li>
+              </ol>
+            </div>
+          </div>
+
+          <!-- Category Breakdown -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>空间分类占比</h2>
+                <p class="muted">按物理块去重统计（跳过 iCloud Dataless 占位符）</p>
+              </div>
+            </div>
+            <div id="category-bars" class="category-bars"></div>
+          </div>
+
+          <!-- Top-50 Heavy Directories with Inline Drilldown -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Top 50 重型目录</h2>
+                <p class="muted">点击任意目录实时调用 <code>/api/inspect</code> 下钻子目录，并可加入清理或发起 AI 诊断</p>
+              </div>
+              <div class="row-actions">
+                <input
+                  type="search"
+                  id="top-dirs-filter"
+                  class="input input-sm"
+                  placeholder="过滤目录路径…"
+                  aria-label="过滤 Top 50 目录"
+                />
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>目录路径</th>
+                    <th class="num">物理占用</th>
+                    <th class="num">逻辑大小</th>
+                    <th class="num">文件数</th>
+                    <th>最近修改</th>
+                    <th class="actions-col">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="top-dirs-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 2: Cleanup -->
+      <section id="view-cleanup" class="view-pane hidden" aria-label="深度清理">
+        <div class="card toolbar-card">
+          <div class="toolbar-main">
+            <div>
+              <h2>深度清理与风险分层</h2>
+              <p id="cleanup-subtitle" class="muted">先预览 Plan，确认无误后再执行；Tier 3 受保护项在执行器底层硬拦截。</p>
+            </div>
+            <div class="row-actions">
+              <button type="button" id="btn-cleanup-ai" class="btn btn-ai">
+                发起 AI 语义诊断
+              </button>
+              <button type="button" id="btn-select-tier1" class="btn btn-secondary">
+                全选安全项 (Tier 1)
+              </button>
+              <button type="button" id="btn-clear-cleanup-sel" class="btn btn-ghost">
+                清空勾选
+              </button>
+            </div>
+          </div>
+
+          <div id="cleanup-ai-summary" class="inline-alert alert-info hidden"></div>
+          <div id="cleanup-blindspot-note" class="inline-alert alert-warning hidden"></div>
+        </div>
+
+        <div id="cleanup-empty" class="card empty-state hidden">
+          <h3>暂无清理候选项</h3>
+          <p class="muted">请先运行磁盘扫描，或在「总览」页下钻大目录后点击「加入清理」，或点击上方「发起 AI 语义诊断」。</p>
+        </div>
+
+        <div id="cleanup-groups" class="stack-md">
+          <!-- Tier 1 -->
+          <div id="tier1-section" class="card tier-card tier-1">
+            <div class="tier-header">
+              <div class="tier-title-wrap">
+                <span class="tier-dot dot-safe"></span>
+                <h3>第一梯队：安全可重建 (Tier 1)</h3>
+                <span id="tier1-meta" class="muted"></span>
+              </div>
+              <button type="button" id="btn-tier1-inline-select" class="btn btn-secondary btn-xs">全选安全项</button>
+            </div>
+            <p id="apfs-caveat-banner" class="inline-alert alert-neutral hidden">
+              提示：<code>uv</code> / <code>pnpm</code> / <code>conda</code> 等可能存在 APFS clone 或硬链接共享块，清理前预估值可能高于净释放空间。
+            </p>
+            <div id="tier1-list" class="candidate-list"></div>
+          </div>
+
+          <!-- Tier 2 -->
+          <div id="tier2-section" class="card tier-card tier-2">
+            <div class="tier-header">
+              <div class="tier-title-wrap">
+                <span class="tier-dot dot-warn"></span>
+                <h3>第二梯队：需逐项确认 (Tier 2 · 规则 / AI / 手动)</h3>
+                <span id="tier2-meta" class="muted"></span>
+              </div>
+            </div>
+            <div id="tier2-list" class="candidate-list"></div>
+          </div>
+
+          <!-- Tier 3 -->
+          <div id="tier3-section" class="card tier-card tier-3">
+            <div class="tier-header">
+              <div class="tier-title-wrap">
+                <span class="tier-dot dot-danger"></span>
+                <h3>第三梯队：已保护 (Tier 3 · 运行中 / 权限受限 / 黑名单硬拦截)</h3>
+                <span id="tier3-meta" class="muted"></span>
+              </div>
+            </div>
+            <div id="tier3-list" class="candidate-list"></div>
+          </div>
+        </div>
+
+        <!-- Cleanup Execution Result Banner -->
+        <div id="cleanup-result-card" class="card result-card hidden" role="region" aria-label="清理执行结果"></div>
+
+        <!-- Sticky Bottom Execution Bar -->
+        <div class="sticky-action-bar card">
+          <div class="action-options">
+            <label class="checkbox-label">
+              <input type="checkbox" id="opt-thin-snapshots" checked />
+              <span>清理后按释放量薄化 Time Machine 本地快照</span>
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="opt-permanent-tier2" />
+              <span>Tier 2 永久删除（默认关闭，优先移入系统废纸篓）</span>
+            </label>
+            <label id="opt-allow-dirty-wrap" class="checkbox-label danger-confirm hidden">
+              <input type="checkbox" id="opt-allow-dirty" />
+              <span>危险确认：我已检查并允许清理选中的 <strong>git dirty</strong> 未提交工作区（仍优先移入废纸篓）</span>
+            </label>
+          </div>
+          <div class="action-buttons">
+            <span id="cleanup-selection-summary" class="selection-summary">已选 0 项 · 预估 0 B</span>
+            <button type="button" id="btn-clean-preview" class="btn btn-secondary" disabled>预览计划</button>
+            <button type="button" id="btn-clean-execute" class="btn btn-danger" disabled>执行已选 (0 项)</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 3: Organize (WeChat & Scattered Files) -->
+      <section id="view-organize" class="view-pane hidden" aria-label="归类整理">
+        <div class="card alert-banner alert-safe">
+          <div class="banner-head">
+            <div>
+              <h3>微信文件强制「复制 + SHA-256 校验」，绝不删微信原库</h3>
+              <p class="muted">
+                微信来源文件仅执行校验复制归档；普通散落文件与包/文件夹（<code>.app</code>、<code>.pages</code>、普通子目录）按原子单元处理不拆散；支持跨源精确重复副本回收及一键回滚 (<code>undo</code>)。
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div class="card toolbar-card">
+          <div class="organize-controls-grid">
+            <label class="field">
+              <span>归档目标根目录（读取 2 层已有目录骨架）</span>
+              <input type="text" id="org-target-root" class="input" placeholder="~/Documents" />
+            </label>
+            <label class="field">
+              <span>额外微信 / 聊天文件目录（可选，逗号分隔）</span>
+              <input type="text" id="org-extra-wechat" class="input" placeholder="例如 ~/Documents/WeChatWorkFiles" />
+            </label>
+          </div>
+
+          <div class="source-toggles">
+            <span class="muted">扫描来源：</span>
+            <label class="checkbox-label">
+              <input type="checkbox" id="org-src-wechat" checked />
+              <span>微信 Mac 接收文件 (3.x / 4.x 自动探测)</span>
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="org-src-downloads" checked />
+              <span>~/Downloads</span>
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="org-src-desktop" checked />
+              <span>~/Desktop</span>
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="org-src-documents" checked />
+              <span>~/Documents (顶层未归档)</span>
+            </label>
+          </div>
+
+          <div class="toolbar-footer">
+            <div class="row-actions">
+              <button type="button" id="btn-org-scan" class="btn btn-secondary">扫描微信与散落文件</button>
+              <button type="button" id="btn-org-ai" class="btn btn-ai">AI 智能归类建议</button>
+            </div>
+            <div class="row-actions">
+              <button type="button" id="btn-org-refresh-runs" class="btn btn-ghost btn-sm">刷新回滚历史</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Organize Scan Summary & Duplicate Groups -->
+        <div id="org-summary-card" class="card hidden">
+          <div class="card-header">
+            <div>
+              <h3>扫描发现与精确去重</h3>
+              <p id="org-summary-text" class="muted"></p>
+            </div>
+            <div id="org-dup-badge" class="pill pill-warn hidden"></div>
+          </div>
+          <div id="org-blindspots" class="inline-alert alert-warning hidden"></div>
+          <div id="org-skeleton-wrap" class="skeleton-wrap hidden">
+            <span class="muted">目标根目录已有分类骨架：</span>
+            <div id="org-skeleton-tags" class="tag-cloud"></div>
+          </div>
+          <details id="org-dup-details" class="dup-details hidden">
+            <summary id="org-dup-summary">查看精确重复文件组详情</summary>
+            <div id="org-dup-groups-list" class="dup-groups-list"></div>
+          </details>
+        </div>
+
+        <!-- Organize Proposals / Scanned Items Table -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 id="org-table-title">归档建议清单</h3>
+              <p id="org-table-subtitle" class="muted">
+                请先点击「扫描微信与散落文件」或「AI 智能归类建议」生成待整理清单；可直接在右侧编辑目标子目录。
+              </p>
+            </div>
+            <div class="row-actions">
+              <label class="checkbox-label">
+                <input type="checkbox" id="org-select-all" />
+                <span>全选</span>
+              </label>
+            </div>
+          </div>
+
+          <datalist id="target-skeleton-datalist"></datalist>
+
+          <div id="org-empty" class="empty-mini muted">
+            暂无待整理项。请确保已扫描源目录（默认关注 ≥ 1 MiB 文件及常见文档/压缩包/图纸）。
+          </div>
+
+          <div id="org-table-wrap" class="table-wrap hidden">
+            <table class="data-table organize-table">
+              <thead>
+                <tr>
+                  <th class="check-col">选</th>
+                  <th>文件 / 包单元</th>
+                  <th class="num">体积</th>
+                  <th>建议目标目录（相对目标根，可修改）</th>
+                  <th>策略与理由</th>
+                </tr>
+              </thead>
+              <tbody id="org-proposals-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Organize Execution Result -->
+        <div id="org-result-card" class="card result-card hidden"></div>
+
+        <!-- Sticky Organize Execution Bar -->
+        <div class="sticky-action-bar card">
+          <div class="action-options">
+            <label class="checkbox-label">
+              <input type="checkbox" id="org-auto-trash-dups" checked />
+              <span>允许在主文件校验归档后，将勾选的冗余非微信副本移入废纸篓</span>
+            </label>
+          </div>
+          <div class="action-buttons">
+            <span id="org-selection-summary" class="selection-summary">已选 0 项</span>
+            <button type="button" id="btn-org-preview" class="btn btn-secondary" disabled>预览归档</button>
+            <button type="button" id="btn-org-execute" class="btn btn-primary" disabled>执行归档</button>
+          </div>
+        </div>
+
+        <!-- Rollback History Panel -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>操作历史与一键回滚 (<code>undo</code>)</h3>
+              <p class="muted">基于 <code>runs/*.jsonl</code> 事务日志逆序还原已移动文件并安全清理未修改的归档副本</p>
+            </div>
+            <button type="button" id="btn-runs-reload" class="btn btn-ghost btn-sm">刷新记录</button>
+          </div>
+          <div id="undo-result-banner" class="inline-alert hidden"></div>
+          <div id="runs-list" class="runs-list">
+            <div class="empty-mini muted">正在加载执行历史…</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 4: Settings & MCP -->
+      <section id="view-settings" class="view-pane hidden" aria-label="设置与 MCP">
+        <div class="settings-grid">
+          <!-- Config Form -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>AI 模型与行为设置</h2>
+                <p class="muted">配置保存于本地 <code>config.json</code>（<code>0600</code> 权限）；API Key 仅用于本地发起直连请求，页面永远不回显明文。</p>
+              </div>
+              <span id="cfg-api-key-badge" class="pill pill-neutral">API Key: 未配置</span>
+            </div>
+
+            <form id="settings-form" class="stack-md">
+              <div class="form-grid">
+                <label class="field">
+                  <span>AI 服务商 (Provider)</span>
+                  <select id="cfg-provider" class="input">
+                    <option value="OpenAiCompat">OpenAI 兼容 (OpenAI / DeepSeek / OpenRouter)</option>
+                    <option value="Gemini">Google Gemini</option>
+                    <option value="Anthropic">Anthropic Claude</option>
+                    <option value="Ollama">本地 Ollama</option>
+                  </select>
+                </label>
+
+                <label class="field">
+                  <span>模型名称 (Model)</span>
+                  <input type="text" id="cfg-model" class="input" placeholder="gpt-4o-mini" required />
+                </label>
+              </div>
+
+              <label class="field">
+                <span>自定义 Base URL（可选，留空使用官方默认地址）</span>
+                <div class="input-with-action">
+                  <input type="url" id="cfg-base-url" class="input" placeholder="https://api.openai.com/v1" />
+                  <button type="button" id="btn-clear-base-url" class="btn btn-ghost btn-sm">清空</button>
+                </div>
+              </label>
+
+              <label class="field">
+                <span>API Key（密钥输入，留空则保留现有密钥）</span>
+                <div class="input-with-action">
+                  <input
+                    type="password"
+                    id="cfg-api-key"
+                    class="input"
+                    placeholder="输入新 API Key（本地 Ollama 无需填写）"
+                    autocomplete="new-password"
+                  />
+                  <button type="button" id="btn-clear-api-key" class="btn btn-ghost btn-sm">清除已存密钥</button>
+                </div>
+                <span id="cfg-api-key-hint" class="field-hint muted"></span>
+              </label>
+
+              <label class="checkbox-label">
+                <input type="checkbox" id="cfg-redact-home" checked />
+                <span>发送 AI 摘要前将用户主目录路径脱敏为 <code>~</code>（强烈推荐，且绝不发送文件内容）</span>
+              </label>
+
+              <hr class="divider" />
+
+              <div class="form-grid">
+                <label class="field">
+                  <span>默认归档目标根目录</span>
+                  <input type="text" id="cfg-target-root" class="input" placeholder="~/Documents" />
+                </label>
+
+                <label class="field">
+                  <span>待整理文件最小体积 (字节)</span>
+                  <input type="number" id="cfg-min-bytes" class="input" min="0" step="1024" />
+                </label>
+              </div>
+
+              <div class="form-grid">
+                <label class="field">
+                  <span>散落文件默认扫描源（每行一个路径）</span>
+                  <textarea id="cfg-org-sources" class="input textarea" rows="3"></textarea>
+                </label>
+
+                <label class="field">
+                  <span>额外微信 / 聊天文件目录（每行一个路径）</span>
+                  <textarea id="cfg-extra-wechat" class="input textarea" rows="3" placeholder="可选"></textarea>
+                </label>
+              </div>
+
+              <div class="form-grid">
+                <label class="field">
+                  <span>保留历史扫描快照数量</span>
+                  <input type="number" id="cfg-max-snapshots" class="input" min="1" max="100" />
+                </label>
+                <div class="field">
+                  <span>本地数据存储目录（只读）</span>
+                  <input type="text" id="cfg-store-root" class="input" readonly />
+                </div>
+              </div>
+
+              <div id="settings-feedback" class="inline-alert hidden"></div>
+
+              <div class="form-actions">
+                <button type="submit" id="btn-save-settings" class="btn btn-primary">保存设置</button>
+              </div>
+            </form>
+          </div>
+
+          <!-- MCP Snippets -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>MCP Server 一键接入 (<code>disksage mcp</code>)</h2>
+                <p class="muted">无需额外配置 BYOK API Key，直接复用你已有的 Claude Code / Cursor / Antigravity 作为语义大脑。</p>
+              </div>
+              <button type="button" id="btn-reload-mcp" class="btn btn-ghost btn-sm">刷新路径</button>
+            </div>
+
+            <div id="mcp-binary-info" class="inline-alert alert-neutral"></div>
+            <div id="mcp-snippets-container" class="stack-md"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Reusable Modal (Preview Plan / Confirm) -->
+    <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-dialog card">
+        <div class="modal-header">
+          <h3 id="modal-title">计划预览</h3>
+          <button type="button" id="btn-modal-close" class="btn btn-ghost btn-xs" aria-label="关闭">✕</button>
+        </div>
+        <div id="modal-body" class="modal-body"></div>
+        <div class="modal-footer">
+          <button type="button" id="btn-modal-cancel" class="btn btn-ghost">取消</button>
+          <button type="button" id="btn-modal-confirm" class="btn btn-primary hidden">确认执行</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toast Container -->
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
